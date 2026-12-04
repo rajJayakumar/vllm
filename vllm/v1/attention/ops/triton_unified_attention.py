@@ -1039,6 +1039,11 @@ def unified_attention(
     # WINDOW_SEGMENTS). Takes effect only for plain causal sliding windows;
     # False forces the whole-sequence split (for testing and A/B runs).
     window_aware_segments: bool = True,
+    # For launch tuning: (BLOCK_M, TILE_SIZE, num_warps, num_stages) replacing the
+    # built-in launch for batches whose longest query exceeds MAX_3D_QUERY_LEN.
+    # Ignored under batch invariance and for INT4 caches. With tensor descriptors,
+    # TILE_SIZE is capped at the block size and must divide it.
+    prefill_launch: tuple[int, int, int, int] | None = None,
 ):
     # Resolve causal: bool or per-seq tensor.
     use_per_seq_causal = isinstance(causal, torch.Tensor)
@@ -1131,6 +1136,11 @@ def unified_attention(
     launch_num_warps: int | None = None
     launch_num_stages: int | None = None
     tuned_prefill_tile: int | None = None
+    launch_override = (
+        prefill_launch
+        if max_seqlen_q > MAX_3D_QUERY_LEN and not is_batch_invariant
+        else None
+    )
 
     # Prefill-shaped head_size 256 batches (diffusion-gemma canvas, gemma-4
     # sliding layers) are under-tiled by the decode defaults. BLOCK_M=32 is
@@ -1142,6 +1152,7 @@ def unified_attention(
         head_size == 256
         # Preserve batch invariance between single- and multi-query calls.
         and not is_batch_invariant
+        and launch_override is None
         and max_seqlen_q > 1
         and num_queries_per_kv <= 16
         and (
@@ -1167,6 +1178,7 @@ def unified_attention(
         and num_queries_per_kv <= 16
         and q.element_size() <= 2
         and not is_batch_invariant
+        and launch_override is None
     ):
         config = _prefill_band_config(
             _GFX1201_2D_CONFIGS, head_size_padded, max_seqlen_q
@@ -1179,6 +1191,20 @@ def unified_attention(
         ):
             BLOCK_M, rdna_prefill_tile, launch_num_warps, launch_num_stages = config
             BLOCK_Q = BLOCK_M // num_queries_per_kv
+
+    if launch_override is not None:
+        BLOCK_M, tuned_prefill_tile, launch_num_warps, launch_num_stages = (
+            launch_override
+        )
+        if BLOCK_M & (BLOCK_M - 1) or tuned_prefill_tile & (tuned_prefill_tile - 1):
+            raise ValueError("BLOCK_M and TILE_SIZE must be powers of 2")
+        if num_queries_per_kv > BLOCK_M:
+            raise ValueError(
+                f"BLOCK_M={BLOCK_M} is below num_queries_per_kv={num_queries_per_kv}"
+            )
+        if q.element_size() == 1 and tuned_prefill_tile < 32:
+            raise ValueError("An fp8 query needs TILE_SIZE >= 32")
+        BLOCK_Q = BLOCK_M // num_queries_per_kv
 
     # Ideally we would launch with kernel with:
     # \sum_i[ceil(query_len[i] / BLOCK_Q)] blocks.
@@ -1306,7 +1332,11 @@ def unified_attention(
     # threshold). Only launch parameters change; sliding window, sinks, softcap and
     # ALiBi are applied per element inside each tile. Batch-invariant mode keeps the
     # default launch (vLLM then always runs 2D).
-    if (is_gfx1201 or is_gfx1100) and not is_batch_invariant:
+    if (
+        (is_gfx1201 or is_gfx1100)
+        and not is_batch_invariant
+        and launch_override is None
+    ):
         grid_fill = num_seqs * num_kv_heads
         # gfx1100 sliding-window decode: a split-KV batch runs as 2D from this
         # requests x KV heads, and then gets the 2D tuning below.

@@ -64,6 +64,7 @@ def _launch_kwargs(
     chunk_lookback=-1,
     rswa_window=None,
     window_aware_segments=True,
+    prefill_launch=None,
 ):
     """Run the launcher with both kernels mocked. Returns the launch kwargs of
     kernel_unified_attention and of reduce_segments (None if not launched)."""
@@ -106,6 +107,7 @@ def _launch_kwargs(
         ),
         rswa_window=rswa_window,
         window_aware_segments=window_aware_segments,
+        prefill_launch=prefill_launch,
     )
     reduce_call = reduce.__getitem__.return_value.call_args
     return (
@@ -1513,3 +1515,116 @@ def test_triton_unified_attn_window_aware_segments(
             sliding_window=sliding_window,
         )
         torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "launch", [(16, 64, 4, 2), (32, 32, 4, 2), (64, 32, 4, 2), (128, 32, 8, 1)]
+)
+@pytest.mark.parametrize("q_dtype", QDTYPES)
+@torch.inference_mode()
+def test_prefill_launch_matches_reference(
+    launch: tuple[int, int, int, int], q_dtype: torch.dtype | None
+) -> None:
+    """A `prefill_launch` config, as the launch tuner times it, still computes
+    attention for a batch mixing prefill and decode rows."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+    query_lens, kv_lens = [1, 5, 129], [1328, 18, 463]
+    num_query_heads, num_kv_heads, head_size, block_size, num_blocks = (
+        8,
+        2,
+        128,
+        16,
+        2048,
+    )
+    scale = head_size**-0.5
+
+    query = torch.randn(
+        sum(query_lens), num_query_heads, head_size, dtype=torch.bfloat16
+    )
+    key_cache = torch.randn(
+        num_blocks, block_size, num_kv_heads, head_size, dtype=torch.bfloat16
+    )
+    value_cache = torch.randn_like(key_cache)
+    block_tables = torch.randint(
+        0,
+        num_blocks,
+        (len(kv_lens), triton.cdiv(max(kv_lens), block_size)),
+        dtype=torch.int32,
+    )
+    q, k, v = query, key_cache, value_cache
+    q_descale = k_descale = v_descale = None
+    kv_quant_mode = KVQuantMode.NONE
+    if q_dtype is not None:
+        q, k, v = query.to(q_dtype), key_cache.to(q_dtype), value_cache.to(q_dtype)
+        q_descale = torch.tensor(1.0, dtype=torch.float32)
+        k_descale = v_descale = torch.ones(len(kv_lens), num_kv_heads)
+        kv_quant_mode = KVQuantMode.FP8_PER_TENSOR
+    output = torch.empty_like(query)
+
+    unified_attention(
+        q=q,
+        k=k,
+        v=v,
+        out=output,
+        cu_seqlens_q=torch.tensor([0, *query_lens], dtype=torch.int32).cumsum(
+            0, dtype=torch.int32
+        ),
+        max_seqlen_q=max(query_lens),
+        seqused_k=torch.tensor(kv_lens, dtype=torch.int32),
+        max_seqlen_k=max(kv_lens),
+        softmax_scale=scale,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=block_tables,
+        softcap=0,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        kv_quant_mode=kv_quant_mode,
+        prefill_launch=launch,
+    )
+
+    ref_output = ref_paged_attn(
+        query=q.to(torch.bfloat16),
+        key_cache=k.to(torch.bfloat16),
+        value_cache=v.to(torch.bfloat16),
+        query_lens=query_lens,
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        sliding_window=None,
+        soft_cap=None,
+    )
+    atol, rtol = (1.5e-2, 1e-2) if q_dtype is None else (1.5e-1, 1.5e-1)
+    torch.testing.assert_close(output, ref_output, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize(
+    ("query_len", "applied"), [(1, False), (MAX_3D_QUERY_LEN, False), (16, True)]
+)
+def test_prefill_launch_leaves_decode_and_split_k_batches(
+    monkeypatch, query_len: int, applied: bool
+) -> None:
+    """The tuner's launch only replaces the launch of batches with a query longer
+    than MAX_3D_QUERY_LEN; decode and spec-decode verify keep theirs."""
+    launch = (32, 64, 4, 2)
+    kwargs, _ = _launch_kwargs(
+        monkeypatch, query_len, _scratch(64), prefill_launch=launch
+    )
+    used = tuple(
+        kwargs.get(k) for k in ("BLOCK_M", "TILE_SIZE", "num_warps", "num_stages")
+    )
+    assert (used == launch) is applied
+    assert not (applied and kwargs["IS_3D"])
+
+
+@pytest.mark.parametrize(
+    ("launch", "error"),
+    [((4, 32, 4, 2), "num_queries_per_kv"), ((32, 48, 4, 2), "powers of 2")],
+)
+def test_prefill_launch_rejects_invalid_launch(
+    monkeypatch, launch: tuple[int, int, int, int], error: str
+) -> None:
+    with pytest.raises(ValueError, match=error):
+        _launch_kwargs(monkeypatch, 16, _scratch(64), prefill_launch=launch)
